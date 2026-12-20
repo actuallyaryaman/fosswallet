@@ -678,29 +678,35 @@ class PassStoreUpdateConcurrencyTest {
 
     @Test
     fun `response for a pass deleted before persistence is discarded`() =
-        runTest {
+        runBlocking {
             val id = "stale-deleted"
             val original = parse(pkpass("serial-deleted", "https://example.com", "10"), id)
             passRepository.insert(original, PassImages(emptyMap()), null)
-            val executor = FirstCallBarrierExecutor()
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
             val fetchCount = AtomicInteger()
             val api =
-                api { _, _ ->
+                blockingApi(entered, release) {
                     fetchCount.incrementAndGet()
                     UpdateResult.Success(UpdateContent.Downloaded(pkpass("serial-deleted", "https://example.com", "20")))
                 }
-            val store = store(api, executor)
-            val update = async { store.update(original) }
-            executor.entered.await()
-            passRepository.delete(original)
-            executor.release.complete(Unit)
+            val store = store(api)
+            val update = async(Dispatchers.IO) { store.update(original) }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                passRepository.delete(original)
+                release.countDown()
 
-            assertEquals(UpdateResult.NotUpdated, update.await())
-            assertEquals(1, fetchCount.get())
-            assertNull(db.passDao().findById(id))
-            assertTrue(notificationMessages.isEmpty())
-            assertTrue(enqueued().isEmpty())
-            assertTrue(canceled().isEmpty())
+                assertEquals(UpdateResult.NotUpdated, update.await())
+                assertEquals(1, fetchCount.get())
+                assertNull(db.passDao().findById(id))
+                assertTrue(notificationMessages.isEmpty())
+                assertTrue(enqueued().isEmpty())
+                assertTrue(canceled().isEmpty())
+            } finally {
+                release.countDown()
+                update.cancel()
+            }
         }
 
     @Test

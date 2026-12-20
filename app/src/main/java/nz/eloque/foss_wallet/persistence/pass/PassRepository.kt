@@ -15,6 +15,9 @@ import nz.eloque.foss_wallet.model.PassMetadata
 import nz.eloque.foss_wallet.model.PassTagCrossRef
 import nz.eloque.foss_wallet.model.PassWithMetadata
 import nz.eloque.foss_wallet.model.Tag
+import nz.eloque.foss_wallet.persistence.PassFileReplacement
+import nz.eloque.foss_wallet.persistence.withPassFileLock
+import nz.eloque.foss_wallet.persistence.withPassFileRollback
 import java.time.Instant
 import java.util.Locale
 
@@ -24,6 +27,12 @@ class PassRepository
         @param:ApplicationContext private val context: Context,
         private val passDao: PassDao,
     ) {
+        internal var fileReplacementFactory: (String) -> PassFileReplacement = { passId ->
+            PassFileReplacement(context, passId)
+        }
+
+        private fun replacement(passId: String): PassFileReplacement = fileReplacementFactory(passId)
+
         fun all(): Flow<List<PassWithMetadata>> = passDao.all()
 
         suspend fun allPasses(): List<Pass> = passDao.allPasses()
@@ -67,15 +76,40 @@ class PassRepository
             images: PassImages,
             originalPass: OriginalPass?,
         ) {
+            withPassFileLock(pass.id) {
+                val replacements = mutableListOf<PassFileReplacement>()
+                withPassFileRollback(replacements, isCommitted = { passDao.findById(pass.id)?.pass == pass }) {
+                    insertPass(pass, images, originalPass, replacements)
+                }
+            }
+        }
+
+        internal suspend fun insertForTransaction(
+            pass: Pass,
+            images: PassImages,
+            originalPass: OriginalPass?,
+            replacements: MutableList<PassFileReplacement>,
+        ) = insertPass(pass, images, originalPass, replacements)
+
+        private suspend fun insertPass(
+            pass: Pass,
+            images: PassImages,
+            originalPass: OriginalPass?,
+            replacements: MutableList<PassFileReplacement>,
+        ) {
             val id = pass.id
             val metadata = passDao.metadata(id) ?: PassMetadata(id)
             val archived = AutoArchiver.shouldBeAutoArchived(pass, metadata, passDao.findById(id)?.pass)
-            // Files must exist before the row is written, since observers resolve image paths on emission.
-            images.saveToDisk(context, id)
-            originalPass?.saveToDisk(context, id)
+            val replacement = replacement(id)
+            replacements += replacement
+            replacement.stage(images, originalPass)
+            replacement.apply()
+            // Files must exist before the row is committed, since observers resolve image paths on emission.
             passDao.insert(pass)
             passDao.insert(metadata.copy(archived = archived))
         }
+
+        internal suspend fun storedPass(id: String): Pass? = passDao.findById(id)?.pass
 
         suspend fun insertAttachment(
             pass: Pass,
@@ -93,8 +127,10 @@ class PassRepository
         }
 
         suspend fun delete(pass: Pass) {
-            pass.deleteFiles(context)
-            passDao.delete(pass)
+            withPassFileLock(pass.id) {
+                pass.deleteFiles(context)
+                passDao.delete(pass)
+            }
         }
 
         suspend fun delete(attachment: Attachment) {

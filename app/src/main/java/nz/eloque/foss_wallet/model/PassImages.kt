@@ -39,6 +39,18 @@ data class PassImages(
             images.forEach { (name, bytes) -> File(languageDirectory, "$name.png").writeBytes(bytes) }
         }
     }
+
+    /** Files owned by a pass package, as paths relative to its directory. */
+    internal fun managedFiles(): Map<String, ByteArray> {
+        val files = linkedMapOf<String, ByteArray>()
+        IMAGE_NAMES.forEach { name -> images[name]?.let { files["$name.png"] = it } }
+        localized.forEach { (language, localizedImages) ->
+            localizedImages.forEach { (name, bytes) ->
+                files["$language$LPROJ/$name.png"] = bytes
+            }
+        }
+        return files
+    }
 }
 
 /** Resolves a stored pass image by the matching localization, then top level, then English, then any localization. */

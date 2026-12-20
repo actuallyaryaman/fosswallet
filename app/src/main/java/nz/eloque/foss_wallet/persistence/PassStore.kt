@@ -4,15 +4,18 @@ import android.content.Context
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import jakarta.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import nz.eloque.foss_wallet.api.FailureReason
 import nz.eloque.foss_wallet.api.ImportOutcome
 import nz.eloque.foss_wallet.api.ImportResult
@@ -27,6 +30,7 @@ import nz.eloque.foss_wallet.model.PassImages
 import nz.eloque.foss_wallet.model.Tag
 import nz.eloque.foss_wallet.notifications.NotificationService
 import nz.eloque.foss_wallet.parsing.PassParser
+import nz.eloque.foss_wallet.persistence.PassFileReplacement
 import nz.eloque.foss_wallet.persistence.loader.InvalidInputException
 import nz.eloque.foss_wallet.persistence.loader.InvalidPassException
 import nz.eloque.foss_wallet.persistence.loader.Loader
@@ -36,7 +40,9 @@ import nz.eloque.foss_wallet.persistence.loader.PassLoader
 import nz.eloque.foss_wallet.persistence.loader.PassUpdateValidation
 import nz.eloque.foss_wallet.persistence.localization.PassLocalizationRepository
 import nz.eloque.foss_wallet.persistence.pass.PassRepository
+import nz.eloque.foss_wallet.persistence.passFileLock
 import nz.eloque.foss_wallet.shortcut.ShortcutService
+import java.time.Instant
 import java.util.Locale
 import kotlin.coroutines.CoroutineContext
 
@@ -132,7 +138,15 @@ class PassStore
                 }
             currentCoroutineContext().ensureActive()
             // The pass may have been deleted or replaced while the request was in flight.
-            if (!applyUpdateIfCurrent(pass, loadResult)) return UpdateResult.NotUpdated
+            val applied =
+                try {
+                    applyUpdateIfCurrent(pass, loadResult)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return UpdateResult.Failed(FailureReason.Exception(e))
+                }
+            if (!applied) return UpdateResult.NotUpdated
             notificationService.createNotificationChannel()
             val localizedPass =
                 loadResult.pass
@@ -145,14 +159,29 @@ class PassStore
         private suspend fun applyUpdateIfCurrent(
             expected: Pass,
             loadResult: PassLoadResult,
-        ): Boolean =
-            transactionalExecutor.runTransactionally {
+        ): Boolean {
+            var updatedAt: Instant? = null
+            return replacePass(
+                expected.id,
+                isCommitted = {
+                    val stored = passRepository.storedPass(expected.id)
+                    val marker = updatedAt
+                    stored == null ||
+                        stored != expected ||
+                        (marker != null && passRepository.metadata(expected.id)?.updatedAt == marker)
+                },
+            ) { replacements ->
                 val current = passRepository.findById(expected.id)?.pass
-                if (current == null || current != expected) return@runTransactionally false
-                insertContent(loadResult)
-                passRepository.setUpdatedAt(expected)
+                if (current == null || current != expected) return@replacePass false
+                insertContent(loadResult, replacements)
+                val now = Instant.ofEpochMilli(System.currentTimeMillis())
+                val previousUpdatedAt = passRepository.metadata(expected.id)?.updatedAt
+                val marker = if (previousUpdatedAt != null && !now.isAfter(previousUpdatedAt)) previousUpdatedAt.plusMillis(1) else now
+                updatedAt = marker
+                passRepository.setUpdatedAt(expected, marker)
                 true
             }
+        }
 
         /** Re-parses every pass from its stored original, keeping its id, addedAt and deviceId like an update does. */
         suspend fun backfill() {
@@ -226,14 +255,65 @@ class PassStore
         }
 
         private suspend fun insert(loadResult: PassLoadResult) {
-            transactionalExecutor.runTransactionally {
-                insertContent(loadResult)
+            val pass = loadResult.pass.pass
+            replacePass(
+                pass.id,
+                isCommitted = { passRepository.storedPass(pass.id) == pass },
+            ) { replacements ->
+                insertContent(loadResult, replacements)
             }
         }
 
-        private suspend fun insertContent(loadResult: PassLoadResult) {
+        private suspend fun <T> replacePass(
+            passId: String,
+            isCommitted: suspend () -> Boolean,
+            block: suspend (MutableList<PassFileReplacement>) -> T,
+        ): T {
+            val lock = passFileLock(passId)
+            lock.lock()
+            try {
+                val replacements = mutableListOf<PassFileReplacement>()
+                var bodyCompleted = false
+                try {
+                    val result =
+                        transactionalExecutor.runTransactionally {
+                            val value = block(replacements)
+                            bodyCompleted = true
+                            value
+                        }
+                    replacements.asReversed().forEach { it.commit() }
+                    return result
+                } catch (e: Throwable) {
+                    withContext(NonCancellable) {
+                        val committed =
+                            bodyCompleted &&
+                                e is CancellationException &&
+                                replacements.isNotEmpty() &&
+                                runCatching { isCommitted() }.getOrDefault(false)
+                        if (committed) {
+                            replacements.asReversed().forEach { it.commit() }
+                        } else {
+                            replacements.asReversed().forEach { it.rollback() }
+                        }
+                    }
+                    throw e
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        private suspend fun insertContent(
+            loadResult: PassLoadResult,
+            replacements: MutableList<PassFileReplacement>,
+        ) {
             val passWithLocalization = loadResult.pass
-            passRepository.insert(passWithLocalization.pass, loadResult.images, loadResult.originalPass)
+            passRepository.insertForTransaction(
+                passWithLocalization.pass,
+                loadResult.images,
+                loadResult.originalPass,
+                replacements,
+            )
             passWithLocalization.localizations
                 .map {
                     it.copy(
